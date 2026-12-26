@@ -29,9 +29,12 @@
 
 #include <gtest/gtest.h>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 using namespace lrvx;
 
@@ -822,6 +825,99 @@ TEST(HeikinAshiBarPolicyTest, ChainedBarsUsesPreviousHAValues)
   // First bar: HA_Close = (100+110+100+110)/4 = 105, HA_Open = (100+110)/2 = 105
   // Second bar: HA_Open = (prev_HA_Open + prev_HA_Close)/2 = (105+105)/2 = 105
   EXPECT_EQ(result[1].open, Price::fromDouble(105.0));
+}
+
+// The policy keeps each symbol's previous bar. start() used to leave it in
+// place, so the first bar of a second run opened at the price of the first
+// run (#808). The second run now gives the same bars as a new aggregator.
+namespace
+{
+using HaTrade = std::tuple<SymbolId, double, int>;  // symbol, price, second
+
+}  // namespace
+
+TEST(HeikinAshiBarPolicyTest, StartForgetsThePreviousRun)
+{
+  constexpr SymbolId SYM_A = 1;
+  constexpr SymbolId SYM_B = 2;
+  const std::vector<HaTrade> firstRun = {
+      {SYM_A, 100, 0},
+      {SYM_B, 50, 1},
+      {SYM_A, 100, 61},
+      {SYM_B, 50, 62},
+      {SYM_A, 100, 121},
+      {SYM_B, 50, 122},
+  };
+  const std::vector<HaTrade> secondRun = {
+      {SYM_A, 200, 1000},
+      {SYM_B, 80, 1001},
+      {SYM_A, 210, 1070},
+      {SYM_B, 90, 1071},
+  };
+
+  std::vector<Bar> reusedBars;
+  std::vector<SymbolId> reusedSymbols;
+  // On the heap: a BarBus is about 750 KB, and two of them on the stack
+  // overflow the 1 MB stack of a Windows thread.
+  auto reusedBus = std::make_unique<BarBus>();
+  reusedBus->enableDrainOnStop();
+  auto reusedStrat = std::make_unique<TestStrategy>(reusedBars, &reusedSymbols);
+  reusedBus->subscribe(reusedStrat.get());
+  reusedBus->start();
+  HeikinAshiBarAggregator reused(HeikinAshiBarPolicy(INTERVAL), reusedBus.get());
+  reused.start();
+  for (const auto& [symbol, price, second] : firstRun)
+  {
+    reused.onTrade(makeTrade(symbol, price, 1, second));
+  }
+  reused.stop();
+  reused.start();
+  for (const auto& [symbol, price, second] : secondRun)
+  {
+    reused.onTrade(makeTrade(symbol, price, 1, second));
+  }
+  reused.stop();
+  reusedBus->stop();
+
+  std::vector<Bar> freshBars;
+  std::vector<SymbolId> freshSymbols;
+  auto freshBus = std::make_unique<BarBus>();
+  freshBus->enableDrainOnStop();
+  auto freshStrat = std::make_unique<TestStrategy>(freshBars, &freshSymbols);
+  freshBus->subscribe(freshStrat.get());
+  freshBus->start();
+  HeikinAshiBarAggregator fresh(HeikinAshiBarPolicy(INTERVAL), freshBus.get());
+  fresh.start();
+  for (const auto& [symbol, price, second] : secondRun)
+  {
+    fresh.onTrade(makeTrade(symbol, price, 1, second));
+  }
+  fresh.stop();
+  freshBus->stop();
+
+  // The bus delivers bars after the aggregator hands them over, so the runs
+  // are told apart by time: the first run ends at 122 s, the second starts at 1000 s.
+  std::vector<Bar> againBars;
+  std::vector<SymbolId> againSymbols;
+  for (std::size_t i = 0; i < reusedBars.size(); ++i)
+  {
+    if (reusedBars[i].startTime >= ts(500))
+    {
+      againBars.push_back(reusedBars[i]);
+      againSymbols.push_back(reusedSymbols[i]);
+    }
+  }
+  ASSERT_GT(reusedBars.size(), againBars.size());  // the first run made bars too
+  ASSERT_EQ(freshBars.size(), 4u);                 // two bars for each symbol
+  ASSERT_EQ(againBars.size(), freshBars.size());
+  for (std::size_t i = 0; i < freshBars.size(); ++i)
+  {
+    EXPECT_EQ(againSymbols[i], freshSymbols[i]) << i;
+    EXPECT_EQ(againBars[i].open, freshBars[i].open) << i;
+    EXPECT_EQ(againBars[i].high, freshBars[i].high) << i;
+    EXPECT_EQ(againBars[i].low, freshBars[i].low) << i;
+    EXPECT_EQ(againBars[i].close, freshBars[i].close) << i;
+  }
 }
 
 TEST(HeikinAshiBarPolicyTest, SmoothsTrends)
