@@ -357,15 +357,20 @@ class RequestTimeout(NetworkError):
 class _RefusingExchange(FakeOrderExchange):
     """FakeOrderExchange whose create / cancel / edit can raise a configured error."""
 
-    def __init__(self, *, create_error=None, cancel_error=None, edit_error=None):
+    def __init__(self, *, create_error=None, cancel_error=None, edit_error=None,
+                 create_response=None):
         super().__init__()
         self.create_error = create_error
         self.cancel_error = cancel_error
         self.edit_error = edit_error
+        self.create_response = create_response
 
     def _place(self, sym, type_, side, qty, price):
         if self.create_error is not None:
             raise self.create_error
+        if self.create_response is not None:
+            self.calls.append((type_, sym, side, qty, price))
+            return dict(self.create_response)
         return super()._place(sym, type_, side, qty, price)
 
     async def cancel_order(self, oid, sym=None):
@@ -513,3 +518,15 @@ def test_failed_cancel_or_modify_does_not_reject_or_close_order(action):
     assert closed == []
     assert strategy.order_id in broker._lrvx_to_ccxt_order
 
+
+def test_post_accept_value_error_produces_no_rejected():
+    fake = _RefusingExchange(
+        create_response={"id": "7", "status": "open", "filled": "n/a"},
+    )
+    strategy, _, errors, closed = _drive_with_closed_spy(
+        fake, lambda syms: _RecordingReasons(syms, lambda s: s.limit_buy(99.0, 1.0)))
+
+    assert len(fake.calls) == 1
+    assert len(errors) == 1 and isinstance(errors[0][1], ValueError)
+    assert strategy.reasons == []
+    assert closed == []

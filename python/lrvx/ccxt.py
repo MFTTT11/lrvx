@@ -385,8 +385,15 @@ def _is_exchange_error(exc: BaseException) -> bool:
     return any(cls.__name__ in _CCXT_EXCHANGE_ERROR_NAMES for cls in type(exc).__mro__)
 
 
+class _PreSendValidationError(ValueError):
+    """Raised by CcxtBroker's pre-send checks before calling the exchange."""
+
+
 def _is_placement_refusal(exc: BaseException) -> bool:
-    return isinstance(exc, (ValueError, UnsupportedOrderType)) or _is_exchange_error(exc)
+    return (
+        isinstance(exc, (_PreSendValidationError, UnsupportedOrderType))
+        or _is_exchange_error(exc)
+    )
 
 
 @dataclass
@@ -1035,21 +1042,21 @@ class CcxtBroker:
     def _qty(sig: Any) -> float:
         q = float(getattr(sig, "quantity", 0.0))
         if q <= 0:
-            raise ValueError(f"non-positive quantity {q!r} on signal")
+            raise _PreSendValidationError(f"non-positive quantity {q!r} on signal")
         return q
 
     @staticmethod
     def _price(sig: Any) -> float:
         p = float(getattr(sig, "price", 0.0))
         if p <= 0:
-            raise ValueError(f"non-positive price {p!r} on signal")
+            raise _PreSendValidationError(f"non-positive price {p!r} on signal")
         return p
 
     @staticmethod
     def _trigger(sig: Any) -> float:
         p = float(getattr(sig, "trigger_price", 0.0))
         if p <= 0:
-            raise ValueError(f"non-positive trigger_price {p!r} on signal")
+            raise _PreSendValidationError(f"non-positive trigger_price {p!r} on signal")
         return p
 
     def _track_order(self, ccxt_sym: Optional[str], sig: Any, res: Any) -> None:
@@ -1090,19 +1097,19 @@ class CcxtBroker:
 
     async def _place_market(self, sym: Optional[str], side: str, sig: Any) -> None:
         if not sym:
-            raise ValueError("MARKET order requires a tracked symbol")
+            raise _PreSendValidationError("MARKET order requires a tracked symbol")
         qty = self._qty(sig)
         if side == "buy":
             res = await self.exchange.create_market_buy_order(sym, qty)
         elif side == "sell":
             res = await self.exchange.create_market_sell_order(sym, qty)
         else:
-            raise ValueError(f"unknown side {side!r}")
+            raise _PreSendValidationError(f"unknown side {side!r}")
         self._track_order(sym, sig, res)
 
     async def _place_limit(self, sym: Optional[str], side: str, sig: Any) -> None:
         if not sym:
-            raise ValueError("LIMIT order requires a tracked symbol")
+            raise _PreSendValidationError("LIMIT order requires a tracked symbol")
         qty = self._qty(sig)
         price = self._price(sig)
         if side == "buy":
@@ -1110,12 +1117,12 @@ class CcxtBroker:
         elif side == "sell":
             res = await self.exchange.create_limit_sell_order(sym, qty, price)
         else:
-            raise ValueError(f"unknown side {side!r}")
+            raise _PreSendValidationError(f"unknown side {side!r}")
         self._track_order(sym, sig, res)
 
     async def _place_stop_market(self, sym: Optional[str], side: str, sig: Any) -> None:
         if not sym:
-            raise ValueError("STOP_MARKET requires a tracked symbol")
+            raise _PreSendValidationError("STOP_MARKET requires a tracked symbol")
         res = await self.exchange.create_order(
             sym, "stop_market", side, self._qty(sig), None,
             {"stopPrice": self._trigger(sig)},
@@ -1124,7 +1131,7 @@ class CcxtBroker:
 
     async def _place_stop_limit(self, sym: Optional[str], side: str, sig: Any) -> None:
         if not sym:
-            raise ValueError("STOP_LIMIT requires a tracked symbol")
+            raise _PreSendValidationError("STOP_LIMIT requires a tracked symbol")
         res = await self.exchange.create_order(
             sym, "stop_limit", side, self._qty(sig), self._price(sig),
             {"stopPrice": self._trigger(sig)},
@@ -1133,7 +1140,7 @@ class CcxtBroker:
 
     async def _place_tp_market(self, sym: Optional[str], side: str, sig: Any) -> None:
         if not sym:
-            raise ValueError("TP_MARKET requires a tracked symbol")
+            raise _PreSendValidationError("TP_MARKET requires a tracked symbol")
         res = await self.exchange.create_order(
             sym, "take_profit_market", side, self._qty(sig), None,
             {"stopPrice": self._trigger(sig)},
@@ -1142,7 +1149,7 @@ class CcxtBroker:
 
     async def _place_tp_limit(self, sym: Optional[str], side: str, sig: Any) -> None:
         if not sym:
-            raise ValueError("TP_LIMIT requires a tracked symbol")
+            raise _PreSendValidationError("TP_LIMIT requires a tracked symbol")
         res = await self.exchange.create_order(
             sym, "take_profit_limit", side, self._qty(sig), self._price(sig),
             {"stopPrice": self._trigger(sig)},
@@ -1153,7 +1160,7 @@ class CcxtBroker:
         self, sym: Optional[str], side: str, sig: Any,
     ) -> None:
         if not sym:
-            raise ValueError("TRAILING_STOP requires a tracked symbol")
+            raise _PreSendValidationError("TRAILING_STOP requires a tracked symbol")
         # trailing_stop() and trailing_stop_percent() send the same
         # order_type; only the field that is set tells them apart.
         bps = int(getattr(sig, "trailing_bps", 0) or 0)
@@ -1163,7 +1170,7 @@ class CcxtBroker:
         elif offset > 0:
             params = {"trailingDelta": offset}
         else:
-            raise ValueError(
+            raise _PreSendValidationError(
                 "TRAILING_STOP needs a positive trailing_offset or "
                 f"trailing_bps, got trailing_offset={offset!r}, trailing_bps={bps!r}")
         res = await self.exchange.create_order(
@@ -1173,7 +1180,7 @@ class CcxtBroker:
 
     async def _place_close(self, sym: Optional[str], side: str, sig: Any) -> None:
         if not sym:
-            raise ValueError("CLOSE_POSITION requires a tracked symbol")
+            raise _PreSendValidationError("CLOSE_POSITION requires a tracked symbol")
         res = await self.exchange.create_order(
             sym, "market", side, self._qty(sig), None, {"reduceOnly": True},
         )
