@@ -113,7 +113,7 @@ class _AlgoBase:
         return float(self._native.remaining_qty)
 
     def is_done(self) -> bool:
-        return bool(self._native.is_done())
+        return bool(self._native.is_done()) and not self._queued
 
     def report_fill(self, qty: float) -> None:
         self._native.report_fill(float(qty))

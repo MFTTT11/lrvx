@@ -266,9 +266,11 @@ class SubmitFailureTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, f"submit failed for order {fail_id}"):
             algo.step(10_000_000_000, ex)
+        self.assertFalse(algo.is_done())
 
         # Retry submits only the failed order and those queued behind it.
         retried = algo.step(10_000_000_000, ex)
+        self.assertTrue(algo.is_done())
         self.assertEqual([o.order_id for o in retried], expected_retry_ids)
         self.assertEqual([c["id"] for c in ex.calls], [1, 2, 3, 4])
         self.assertAlmostEqual(sum(c["qty"] for c in ex.calls), 4.0)
@@ -280,6 +282,31 @@ class SubmitFailureTests(unittest.TestCase):
         self._assert_fail_once_twap(fail_id=1, expected_retry_ids=[1, 2, 3, 4])
         self._assert_fail_once_twap(fail_id=2, expected_retry_ids=[2, 3, 4])
         self._assert_fail_once_twap(fail_id=4, expected_retry_ids=[4])
+
+    def test_is_done_waits_for_queued_last_order(self) -> None:
+        algo = ea.TWAPExecutor(
+            target_qty=4.0, side="buy", symbol=1,
+            duration_ns=4_000_000_000, slice_count=4, start_time_ns=0,
+        )
+        ex = _FailOnceExecutor(fail_order_id=4)
+
+        now_ns = 0
+        failures = 0
+        steps = 0
+        while not algo.is_done():
+            steps += 1
+            self.assertLess(steps, 20, "is_done() never became True")
+            try:
+                algo.step(now_ns, ex)
+            except RuntimeError:
+                failures += 1
+                self.assertFalse(algo.is_done())
+            now_ns += 1_000_000_000
+
+        self.assertEqual(failures, 1)
+        self.assertTrue(algo.is_done())
+        self.assertEqual([c["id"] for c in ex.calls], [1, 2, 3, 4])
+        self.assertAlmostEqual(sum(c["qty"] for c in ex.calls), 4.0)
 
     def test_twap_queued_orders_precede_newly_emitted_slices(self) -> None:
         algo = ea.TWAPExecutor(
@@ -313,8 +340,10 @@ class SubmitFailureTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, f"submit failed for order {fail_id}"):
             algo.step(5_000, ex)
+        self.assertFalse(algo.is_done())
 
         retried = algo.step(5_000, ex)
+        self.assertTrue(algo.is_done())
         self.assertEqual([o.order_id for o in retried], expected_retry_ids)
         self.assertEqual([c["id"] for c in ex.calls], [1, 2, 3, 4])
         self.assertAlmostEqual(sum(c["qty"] for c in ex.calls), 600.0)
