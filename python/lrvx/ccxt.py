@@ -342,9 +342,7 @@ def _is_not_supported(exc: BaseException) -> bool:
     ns_cls = _ccxt_error_class("NotSupported")
     if ns_cls is not None and isinstance(exc, ns_cls):
         return True
-    if any("notsupported" in cls.__name__.lower() for cls in type(exc).__mro__):
-        return True
-    return "not support" in str(exc).lower()
+    return any("notsupported" in cls.__name__.lower() for cls in type(exc).__mro__)
 
 
 @dataclass
@@ -478,6 +476,7 @@ class CcxtBroker:
     _tasks: list = field(default_factory=list, init=False, repr=False)
     _loop: Optional[asyncio.AbstractEventLoop] = field(default=None, init=False, repr=False)
     _markets_loaded: bool = field(default=False, init=False, repr=False)
+    _stopped: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.retry_initial_delay <= 0:
@@ -560,7 +559,8 @@ class CcxtBroker:
                         self.on_error("exchange.close", e)
 
     async def stop(self) -> None:
-        """Cancel all stream tasks. Idempotent. Does not close exchange."""
+        """Cancel all running tasks. Idempotent. Does not close exchange."""
+        self._stopped = True
         for t in self._tasks:
             t.cancel()
         if self._tasks:
@@ -705,7 +705,10 @@ class CcxtBroker:
         cancelled (typically via ``Ctrl+C`` or an outer ``async
         with`` exit).
         """
+        self._stopped = False
         await self._ensure_exchange()
+        if self._stopped:
+            return
         valid = {"trades", "book", "bbo", "orders"}
         unknown = [s for s in streams if s not in valid]
         if unknown:
@@ -731,7 +734,27 @@ class CcxtBroker:
         self._loop = asyncio.get_running_loop()
 
         if reconcile:
-            await self._reconcile_positions()
+            reconcile_task = asyncio.create_task(
+                self._reconcile_positions(),
+                name="ccxt-reconcile",
+            )
+            self._tasks.append(reconcile_task)
+            try:
+                await reconcile_task
+            except asyncio.CancelledError:
+                reconcile_task.cancel()
+                try:
+                    await reconcile_task
+                except asyncio.CancelledError:
+                    pass
+                if self._stopped:
+                    return
+                raise
+            finally:
+                if reconcile_task in self._tasks:
+                    self._tasks.remove(reconcile_task)
+            if self._stopped:
+                return
 
         if "trades" in streams:
             for ccxt_sym, lrvx_sym in self._ccxt_to_sym.items():
@@ -1244,7 +1267,7 @@ class CcxtBroker:
 
         positions: list = []
         delay = self.retry_initial_delay
-        while True:
+        while not self._stopped:
             try:
                 res = await self.exchange.fetch_positions()
                 if isinstance(res, list):
@@ -1253,6 +1276,8 @@ class CcxtBroker:
             except asyncio.CancelledError:
                 raise
             except BaseException as e:
+                if self._stopped:
+                    return
                 if _is_not_supported(e):
                     break
                 if _is_network_error(e):
@@ -1262,6 +1287,9 @@ class CcxtBroker:
                     delay = min(delay * self.retry_multiplier, self.retry_max_delay)
                     continue
                 raise
+
+        if self._stopped or self._runner is None:
+            return
 
         for pos in positions:
             ccxt_sym = pos.get("symbol", "")

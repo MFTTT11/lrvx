@@ -162,6 +162,10 @@ class PermissionDenied(Exception):
     pass
 
 
+class ExchangeNotAvailable(Exception):
+    pass
+
+
 class _ScriptedPositionsExchange(FakeOrderExchange):
     """FakeOrderExchange whose fetch_positions / fetch_balance follow a script."""
 
@@ -306,6 +310,199 @@ def test_reconcile_false_skips_fetch_positions_and_failed_balance_does_not_block
     (strategy_bal,), _, errors_bal = _drive(fake_bal, lambda syms: [Holding(syms)])
     assert len(errors_bal) == 1 and errors_bal[0][0] == "balance"
     assert strategy_bal.read == [(2.0, 2.0)]
+
+
+class _RecoveringPositionsExchange(FakeOrderExchange):
+    """Fails fetch_positions with RequestTimeout until `recovered` is flipped True."""
+
+    def __init__(self, positions):
+        super().__init__()
+        self._positions = positions
+        self.recovered = False
+        self.events = []
+
+    async def fetch_positions(self):
+        self.events.append("fetch_positions")
+        if not self.recovered:
+            raise RequestTimeout("positions endpoint unreachable")
+        return [dict(p) for p in self._positions]
+
+    async def watch_trades(self, symbol):
+        self.events.append("watch_trades")
+        return await super().watch_trades(symbol)
+
+
+def test_stop_during_fetch_positions_retries_ends_run_without_starting_streams():
+    pos = [{"symbol": "BTC/USDT", "contracts": 2.0, "side": "long", "entryPrice": 100.0}]
+    fake = _RecoveringPositionsExchange(pos)
+    fake.feed_trades([{"price": 100.0, "amount": 1.0, "side": "buy",
+                       "timestamp": 1_700_000_000_000}])
+
+    errors = []
+    broker = CcxtBroker(
+        "binance",
+        exchange=fake,
+        retry_initial_delay=0.01,
+        retry_max_delay=0.02,
+        retry_multiplier=1.0,
+        on_error=lambda where, e: errors.append((where, type(e).__name__)),
+    )
+
+    async def go():
+        btc = await broker.add_symbol("BTC/USDT")
+        strat = Holding([btc])
+        broker.add_strategy(strat)
+        run = asyncio.create_task(broker.run(streams=("trades",)))
+        try:
+            for _ in range(50):
+                if len(errors) >= 2:
+                    break
+                await asyncio.sleep(0.005)
+            assert len(errors) >= 2
+            await broker.stop()
+            calls_at_stop = fake.events.count("fetch_positions")
+
+            # Exchange recovers after stop(): retries must not resume and streams
+            # must never start.
+            fake.recovered = True
+            await asyncio.sleep(0.05)
+            await asyncio.wait_for(run, timeout=1.0)
+            return strat, calls_at_stop
+        finally:
+            if not run.done():
+                run.cancel()
+                try:
+                    await run
+                except asyncio.CancelledError:
+                    pass
+            await broker.close()
+
+    strategy, calls_at_stop = asyncio.run(go())
+    assert "watch_trades" not in fake.events
+    assert fake.events.count("fetch_positions") == calls_at_stop
+    assert strategy.initial == []
+    assert strategy.read == []
+
+
+def test_close_during_fetch_positions_retries_ends_run_without_error():
+    pos = [{"symbol": "BTC/USDT", "contracts": 2.0, "side": "long", "entryPrice": 100.0}]
+    fake = _RecoveringPositionsExchange(pos)
+    fake.feed_trades([{"price": 100.0, "amount": 1.0, "side": "buy",
+                       "timestamp": 1_700_000_000_000}])
+
+    errors = []
+    broker = CcxtBroker(
+        "binance",
+        exchange=fake,
+        retry_initial_delay=0.01,
+        retry_max_delay=0.02,
+        retry_multiplier=1.0,
+        on_error=lambda where, e: errors.append((where, type(e).__name__)),
+    )
+
+    async def go():
+        btc = await broker.add_symbol("BTC/USDT")
+        strat = Holding([btc])
+        broker.add_strategy(strat)
+        run = asyncio.create_task(broker.run(streams=("trades",)))
+        try:
+            for _ in range(50):
+                if len(errors) >= 2:
+                    break
+                await asyncio.sleep(0.005)
+            assert len(errors) >= 2
+            await broker.close()
+            calls_at_close = fake.events.count("fetch_positions")
+
+            fake.recovered = True
+            await asyncio.sleep(0.05)
+            await asyncio.wait_for(run, timeout=1.0)
+            return strat, calls_at_close
+        finally:
+            if not run.done():
+                run.cancel()
+                try:
+                    await run
+                except asyncio.CancelledError:
+                    pass
+
+    strategy, calls_at_close = asyncio.run(go())
+    assert broker.runner is None
+    assert "watch_trades" not in fake.events
+    assert fake.events.count("fetch_positions") == calls_at_close
+    assert strategy.initial == []
+    assert strategy.read == []
+
+
+def test_permission_denied_with_not_support_text_raises_from_run():
+    fake = _ScriptedPositionsExchange(
+        position_outcomes=[PermissionDenied("this api key does not support futures")]
+    )
+    errors = []
+    broker = CcxtBroker(
+        "binance",
+        exchange=fake,
+        on_error=lambda where, e: errors.append((where, e)),
+    )
+
+    async def go():
+        btc = await broker.add_symbol("BTC/USDT")
+        broker.add_strategy(Holding([btc]))
+        try:
+            with pytest.raises(PermissionDenied, match="does not support futures"):
+                await asyncio.wait_for(broker.run(streams=("trades",)), timeout=1.0)
+        finally:
+            await broker.close()
+
+    asyncio.run(go())
+    assert "watch_trades" not in fake.events
+    assert errors == []
+
+
+def test_exchange_not_available_with_not_support_text_is_retried():
+    pos = [{"symbol": "BTC/USDT", "contracts": 2.0, "side": "long", "entryPrice": 100.0}]
+    fake = _ScriptedPositionsExchange(
+        position_outcomes=[
+            ExchangeNotAvailable("gateway does not support positions temporarily"),
+            pos,
+        ]
+    )
+    fake.feed_trades([{"price": 100.0, "amount": 1.0, "side": "buy",
+                       "timestamp": 1_700_000_000_000}])
+
+    errors = []
+    broker = CcxtBroker(
+        "binance",
+        exchange=fake,
+        retry_initial_delay=0.005,
+        retry_max_delay=0.01,
+        retry_multiplier=1.0,
+        on_error=lambda where, e: errors.append((where, type(e).__name__)),
+    )
+
+    async def go():
+        btc = await broker.add_symbol("BTC/USDT")
+        strat = Holding([btc])
+        broker.add_strategy(strat)
+        run = asyncio.create_task(broker.run(streams=("trades",)))
+        for _ in range(50):
+            if strat.read:
+                break
+            await asyncio.sleep(0.005)
+        await broker.stop()
+        try:
+            await run
+        except asyncio.CancelledError:
+            pass
+        return strat
+
+    strategy = asyncio.run(go())
+    assert errors == [("positions", "ExchangeNotAvailable")]
+    assert strategy.read == [(2.0, 2.0)]
+    assert fake.events.count("fetch_positions") == 2
+    assert fake.events.index("watch_trades") > max(
+        i for i, ev in enumerate(fake.events) if ev == "fetch_positions"
+    )
 
 
 # ── the answer to an edit ────────────────────────────────────────────
