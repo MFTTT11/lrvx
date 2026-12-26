@@ -145,11 +145,6 @@ async def run(config: LiveConfig) -> None:
                         await task
                     except asyncio.CancelledError:
                         pass
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    loop.remove_signal_handler(sig)
-                except (NotImplementedError, RuntimeError):
-                    pass
 
 
 def _setup_logging(level: str) -> None:

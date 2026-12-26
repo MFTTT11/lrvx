@@ -210,6 +210,10 @@ class FakeBroker:
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
+        if mode == "slow_exit":
+            print("BROKER_AEXIT_START", flush=True)
+            await asyncio.wait_for(asyncio.to_thread(sys.stdin.readline), timeout=10.0)
+            print("BROKER_AEXIT_DONE", flush=True)
         return False
 
     async def add_symbol(self, sym):
@@ -290,6 +294,58 @@ mod.main()
                     f"{sig.name} did not exit cleanly (rc={proc.returncode}):\nstdout:\n{full_out}\nstderr:\n{err}",
                 )
                 self.assertIn("shutdown signal received", full_out)
+
+    @unittest.skipIf(os.name != "posix", "POSIX signal delivery test")
+    def test_second_sigterm_during_broker_aexit_finishes_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = _scaffold(tmp, "livebot", template="live")
+            proc = subprocess.Popen(
+                [sys.executable, "-c", self._HARNESS, "slow_exit"],
+                cwd=proj,
+                env=_subprocess_env(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None and proc.stdin is not None
+                seen = []
+                for line in proc.stdout:
+                    seen.append(line)
+                    if "BROKER_READY" in line:
+                        break
+                self.assertTrue(
+                    any("BROKER_READY" in ln for ln in seen),
+                    f"broker never became ready: {''.join(seen)}",
+                )
+                proc.send_signal(signal.SIGTERM)
+                for line in proc.stdout:
+                    seen.append(line)
+                    if "BROKER_AEXIT_START" in line:
+                        break
+                self.assertTrue(
+                    any("BROKER_AEXIT_START" in ln for ln in seen),
+                    f"broker never entered __aexit__: {''.join(seen)}",
+                )
+                proc.send_signal(signal.SIGTERM)
+                for line in proc.stdout:
+                    seen.append(line)
+                    if sum("shutdown signal received" in ln for ln in seen) >= 2:
+                        break
+                rest_out, err = proc.communicate(input="done\n", timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            full_out = "".join(seen) + rest_out
+            self.assertEqual(
+                proc.returncode, 0,
+                f"second SIGTERM during __aexit__ killed process (rc={proc.returncode}):\n"
+                f"stdout:\n{full_out}\nstderr:\n{err}",
+            )
+            self.assertIn("BROKER_AEXIT_DONE", full_out)
+            self.assertGreaterEqual(full_out.count("shutdown signal received"), 2)
 
 
 if __name__ == "__main__":
